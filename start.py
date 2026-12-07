@@ -26,8 +26,9 @@ heartbeat, `[display] present=`, printed by the kernel's broker once the
 compositor is live and presenting.
 
 Usage:
-  python start.py                      build the ISO, boot UEFI, enter the desktop
-  python start.py --bios               same ISO, booted by qemu's BIOS instead
+  python start.py                      open the graphical launcher (no arguments)
+  python start.py --gui                the same, spelled out
+  python start.py --bios               CLI: build the ISO and boot it via BIOS
   python start.py --arch 32            (--bios only) build and boot the 32 bit kernel
   python start.py --shell              boot, stop at the kernel text shell
   python start.py --disk-boot          boot the installed internal disk only
@@ -46,10 +47,16 @@ Usage:
   python start.py --usb-mouse          a USB mouse (relative boot reports)
   python start.py --display none       headless QEMU (scripted checks)
   python start.py --monitor-port 4555  fixed monitor port (default 45678)
+
+Any argument switches to the command line path; with no arguments the launcher
+window opens, so the default start is the picker rather than an immediate build.
 """
 
 import argparse
 import hashlib
+import locale
+import os
+import queue
 import select
 import shutil
 import socket
@@ -59,6 +66,16 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+# The graphical launcher is optional: tkinter ships with the Windows installer
+# but a bare Python may lack it, and the command line has to keep working
+# without one. The class below only touches these when --gui is asked for.
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except Exception:  # pragma: no cover - tkinter is optional
+    tk = None
+    ttk = None
 
 # The VPN tunnel's AES-256-GCM body needs a real AEAD. It is optional: the
 # server still carries plaintext frames without it, and says so when an
@@ -2263,6 +2280,472 @@ def print_boot_report(t_qemu, journal, t_shell, t_desktop):
           f"合计 {t_desktop - t_qemu:.1f}s")
 
 
+# ======================================================================
+# 图形启动器（--gui）
+#
+# 选择平台（x86 / ARM / RISC-V）与位数，打包并运行，构建输出实时进日志。
+# x86 打包出 ISO，用同一条 CLI 路径启动（所以固件、数据盘、串口就绪检测
+# 都和命令行完全一致）；ARM/RISC-V 没有 x86 的引导器，所以直接打包内核
+# 并用各自的 qemu-system-* 以 -kernel 启动。所有输出同时写入
+# build/launcher_gui.log，窗口关掉后还能查到失败原因。
+# ======================================================================
+
+#: 启动器自己的完整记录（构建 stdout/stderr 与 QEMU 输出都写进来）。
+GUI_LOG = BUILD32 / "launcher_gui.log"
+
+#: 每个平台能选的位数与内核对齐：ARMv7 只有 32 位，本内核的 RISC-V 移植是
+#: RV64，x86 则两代都有。界面据此限制选择，而不是给一个会失败的组合。
+TARGETS = {
+    "x86":   {"label": "x86 (PC)"},
+    "arm":   {"label": "ARM (virt)"},
+    "riscv": {"label": "RISC-V (virt)"},
+}
+
+TARGET_ORDER = ("x86", "arm", "riscv")
+
+
+def _free_port(preferred=45678):
+    """A monitor port the next QEMU can bind; probes without claiming."""
+    for port in range(preferred, preferred + 20):
+        if not port_in_use(port):
+            return port
+    return preferred
+
+
+def gui_build_cmd(platform, bits):
+    """The make invocation for one target.
+
+    x86 produces the ISO the CLI path boots. ARM and RISC-V have no ISO boot
+    chain (the loaders are x86 only), so they build the FULL kernel - the one
+    with the process model, display service and applications - and QEMU
+    starts it with -kernel.
+    """
+    make = find_make()
+    if not make:
+        return None
+    if platform == "x86":
+        return [make, "ARCH=%s" % bits, "iso"]
+    return [make, "ARCH=%s" % platform, "FULL=1"]
+
+
+def gui_kernel_path(platform):
+    """The ELF a FULL=1 build of the non-x86 target leaves behind."""
+    if platform == "arm":
+        return ROOT / "buildarm-full" / "haoos-arm.elf"
+    return ROOT / "buildriscv-full" / "haoos-riscv.elf"
+
+
+def gui_serial_log(platform):
+    return BUILD32 / ("gui_serial_%s.log" % platform)
+
+
+def gui_boot_log(bits):
+    return "build/gui_boot_x86%s.log" % bits
+
+
+def gui_run_cmd(platform, bits, boot):
+    """The command that starts the machine for one selection."""
+    if platform == "x86":
+        # Reuse the CLI: it owns the data disk, the monitor keystrokes, the
+        # readiness checks and the auto "gui" command, so there is one launch
+        # path to keep correct rather than two.
+        py = sys.executable or "python"
+        cmd = [py, str(ROOT / "start.py"), "--no-build", "--arch", bits,
+               "--boot-log", gui_boot_log(bits),
+               "--monitor-port", str(_free_port())]
+        if bits == "32" or boot == "BIOS":
+            cmd.append("--bios")
+        if bits == "32":
+            # The i386 kernel has no ring 3 context switch yet (see
+            # mc_scheduler.c: "nothing has written the 32 bit half"), so the
+            # in-kernel GUI that the compositor migration removed cannot be
+            # replaced. Stop at the text shell instead of hanging in `gui`.
+            cmd.append("--shell")
+        return cmd
+
+    qemu = "qemu-system-arm" if platform == "arm" else "qemu-system-riscv64"
+    cpu = "cortex-a15" if platform == "arm" else "rv64"
+    # No -nographic: the QEMU window is what shows ramfb, and the guest
+    # console goes to the log file the launcher can open.
+    return [qemu, "-M", "virt", "-cpu", cpu, "-m", "1024",
+            "-device", "ramfb",
+            "-global", "virtio-mmio.force-legacy=false",
+            "-device", "virtio-keyboard-device,bus=virtio-mmio-bus.0",
+            "-device", "virtio-mouse-device,bus=virtio-mmio-bus.1",
+            "-serial", "file:%s" % gui_serial_log(platform).relative_to(ROOT).as_posix(),
+            "-kernel", str(gui_kernel_path(platform))]
+
+
+class LauncherGui:
+    """Tk front end: one target, one log, build and run as child processes."""
+
+    def __init__(self, root, initial_bits="64"):
+        self.root = root
+        self.initial_bits = initial_bits
+        self._x86_bits = "32" if initial_bits == "32" else "64"
+        self.proc = None
+        self.busy = False
+        self.started = 0.0
+        self.task = ""
+        self.then = None
+        self._packed = None          # (platform, bits) of the last success
+        self._q = queue.Queue()
+        self._file = None
+        self._build_ui()
+        self._sync_platform()
+        self._pump()
+
+    # ---- 界面 ----------------------------------------------------------
+    def _build_ui(self):
+        self.root.title("HaoOS 3.0 启动器")
+        self.root.geometry("1040x680")
+        self.root.minsize(880, 560)
+
+        bar = ttk.Frame(self.root, padding=(12, 10, 12, 4))
+        bar.pack(fill="x")
+
+        ttk.Label(bar, text="平台").grid(row=0, column=0, padx=(0, 6), sticky="w")
+        self.platform = ttk.Combobox(
+            bar, state="readonly", width=16,
+            values=[TARGETS[k]["label"] for k in TARGET_ORDER])
+        self.platform.current(0)
+        self.platform.grid(row=0, column=1, padx=(0, 18), sticky="w")
+        self.platform.bind("<<ComboboxSelected>>",
+                           lambda e: self._sync_platform())
+
+        ttk.Label(bar, text="位数").grid(row=0, column=2, padx=(0, 6), sticky="w")
+        self.bits = ttk.Combobox(bar, state="readonly", width=10)
+        self.bits.grid(row=0, column=3, padx=(0, 18), sticky="w")
+
+        ttk.Label(bar, text="引导").grid(row=0, column=4, padx=(0, 6), sticky="w")
+        self.boot = ttk.Combobox(bar, state="readonly", width=14,
+                                 values=("UEFI", "BIOS"))
+        self.boot.current(0)
+        self.boot.grid(row=0, column=5, padx=(0, 18), sticky="w")
+
+        act = ttk.Frame(self.root, padding=(12, 4, 12, 4))
+        act.pack(fill="x")
+        self.btn_build = ttk.Button(act, text="打包", command=self.on_build)
+        self.btn_run = ttk.Button(act, text="运行", command=self.on_run)
+        self.btn_both = ttk.Button(act, text="打包并运行",
+                                   command=lambda: self.on_build(then_run=True))
+        self.btn_stop = ttk.Button(act, text="停止", command=self.on_stop,
+                                   state="disabled")
+        for b in (self.btn_build, self.btn_run, self.btn_both, self.btn_stop):
+            b.pack(side="left", padx=(0, 8))
+        ttk.Button(act, text="清空日志", command=self.on_clear) \
+            .pack(side="left", padx=(20, 8))
+        ttk.Button(act, text="打开启动器日志",
+                   command=lambda: self.on_open(GUI_LOG)) \
+            .pack(side="left", padx=(0, 8))
+        ttk.Button(act, text="打开内核日志",
+                   command=self.on_open_kernel) \
+            .pack(side="left")
+
+        self.status = ttk.Label(self.root, text="就绪", padding=(14, 2, 12, 6))
+        self.status.pack(fill="x")
+
+        body = ttk.Frame(self.root, padding=(12, 0, 12, 12))
+        body.pack(fill="both", expand=True)
+        self.text = tk.Text(body, wrap="none", state="disabled",
+                            bg="#14161a", fg="#d8dee9",
+                            insertbackground="#d8dee9",
+                            selectbackground="#3b4252",
+                            font=("Consolas", 9), relief="flat")
+        ys = ttk.Scrollbar(body, orient="vertical", command=self.text.yview)
+        xs = ttk.Scrollbar(body, orient="horizontal", command=self.text.xview)
+        self.text.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+
+        self._log("HaoOS 3.0 启动器：选择平台和位数，点“打包并运行”。")
+        self._log("x86 出 ISO（UEFI/BIOS 可选）；ARM / RISC-V 直接打包内核并用 QEMU 启动。")
+        self._log("全部输出同时写入：%s" % GUI_LOG)
+
+    def _platform_key(self):
+        return TARGET_ORDER[self.platform.current()]
+
+    def _bits(self):
+        text = self.bits.get()
+        return text.split()[0] if text else "64"
+
+    def _sync_platform(self):
+        key = self._platform_key()
+        if key == "x86":
+            self.bits.configure(values=("64 位", "32 位"), state="readonly")
+            self.bits.set(self._x86_bits + " 位")
+            self.bits.bind("<<ComboboxSelected>>",
+                           lambda e: self._on_bits())
+            self._sync_boot()
+        elif key == "arm":
+            self.bits.configure(values=("32 位",), state="disabled")
+            self.bits.set("32 位")
+            self.boot.configure(values=("直接内核启动",), state="disabled")
+            self.boot.set("直接内核启动")
+        else:
+            self.bits.configure(values=("64 位",), state="disabled")
+            self.bits.set("64 位")
+            self.boot.configure(values=("直接内核启动",), state="disabled")
+            self.boot.set("直接内核启动")
+
+    def _on_bits(self):
+        """Remember the x86 width across platform switches, then re-lock the
+        boot picker to what that width can actually use."""
+        if self._platform_key() == "x86":
+            self._x86_bits = self._bits()
+        self._sync_boot()
+
+    def _sync_boot(self):
+        if self._bits() == "32":
+            self.boot.configure(values=("BIOS",), state="disabled")
+            self.boot.set("BIOS")
+        else:
+            self.boot.configure(values=("UEFI", "BIOS"), state="readonly")
+            if self.boot.get() not in ("UEFI", "BIOS"):
+                self.boot.set("UEFI")
+
+    # ---- 进程与日志 ----------------------------------------------------
+    def _log(self, line):
+        line = line.replace("\r", "")
+        self.text.configure(state="normal")
+        self.text.insert("end", line + "\n")
+        # Keep the window bounded; the file keeps everything.
+        if int(self.text.index("end-1c").split(".")[0]) > 4000:
+            self.text.delete("1.0", "1500.0")
+        self.text.see("end")
+        self.text.configure(state="disabled")
+        if self._file:
+            try:
+                self._file.write(line + "\n")
+                self._file.flush()
+            except OSError:
+                pass
+
+    def _set_buttons(self):
+        state = "disabled" if self.busy else "normal"
+        for b in (self.btn_build, self.btn_run, self.btn_both):
+            b.configure(state=state)
+        self.btn_stop.configure(state="normal" if self.busy else "disabled")
+
+    def _start(self, cmd, title, then=None):
+        self.busy = True
+        self.task = title
+        self.then = then
+        self.proc = None
+        self.started = time.monotonic()
+        self._set_buttons()
+        self.status.configure(text="%s…" % title)
+        self._log("")
+        self._log("=" * 78)
+        self._log("%s  $ %s" % (title, " ".join(str(c) for c in cmd)))
+        try:
+            self._file = open(GUI_LOG, "a", encoding="utf-8")
+            self._file.write("\n===== %s %s =====\n$ %s\n" % (
+                time.strftime("%Y-%m-%d %H:%M:%S"), title,
+                " ".join(str(c) for c in cmd)))
+            self._file.flush()
+        except OSError as exc:
+            self._log("无法写日志文件：%s" % exc)
+            self._file = None
+
+        # The child's Chinese must reach the window intact. A Windows Python
+        # writes its pipe in the ANSI codepage (cp936) unless told otherwise,
+        # which used to arrive here as mojibake; PYTHONUTF8 makes the child
+        # speak UTF-8, and _decode() still falls back for native tools that
+        # print in the local codepage.
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+
+        popen = {"cwd": str(ROOT), "stdout": subprocess.PIPE,
+                 "stderr": subprocess.STDOUT, "env": env, "bufsize": 0}
+        if os.name == "nt":
+            popen["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            popen["start_new_session"] = True
+        try:
+            self.proc = subprocess.Popen(cmd, **popen)
+        except OSError as exc:
+            self._log("启动失败：%s" % exc)
+            self._finish(255)
+            return
+        threading.Thread(target=self._read, args=(self.proc,),
+                         daemon=True).start()
+        self._tick()
+
+    @staticmethod
+    def _decode(raw):
+        """One line of child output, with the codepage of the tool that
+        printed it: UTF-8 first (the launcher's own child), then the ANSI
+        codepage a native Windows program still writes."""
+        for enc in ("utf-8", "gbk", locale.getpreferredencoding(False)):
+            try:
+                return raw.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return raw.decode("utf-8", "replace")
+
+    def _read(self, proc):
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                self._q.put(("line", self._decode(raw.rstrip(b"\r\n"))))
+        finally:
+            self._q.put(("done", proc.wait()))
+
+    def _pump(self):
+        try:
+            while True:
+                kind, payload = self._q.get_nowait()
+                if kind == "line":
+                    self._log(payload)
+                else:
+                    self._finish(payload)
+        except queue.Empty:
+            pass
+        self.root.after(80, self._pump)
+
+    def _tick(self):
+        if not self.busy:
+            return
+        self.status.configure(
+            text="%s… %.0fs" % (self.task, time.monotonic() - self.started))
+        self.root.after(500, self._tick)
+
+    def _finish(self, rc):
+        self._log("（进程结束，退出码 %s）" % rc)
+        if rc != 0:
+            self._log("  排查：日志里第一条 error 就是原因；"
+                      "完整输出见“打开启动器日志”。")
+        self._log("")
+        self.busy = False
+        self.proc = None
+        if self._file:
+            try:
+                self._file.close()
+            except OSError:
+                pass
+            self._file = None
+        self._set_buttons()
+        then = self.then
+        self.then = None
+        if rc == 0 and then:
+            self.status.configure(text="就绪")
+            then()
+        else:
+            self.status.configure(
+                text="%s（退出码 %s）" % ("完成" if rc == 0 else "失败", rc))
+
+    # ---- 动作 ----------------------------------------------------------
+    def on_build(self, then_run=False):
+        if self.busy:
+            return
+        key = self._platform_key()
+        bits = self._bits()
+        cmd = gui_build_cmd(key, bits)
+        if cmd is None:
+            self._log("找不到 make / mingw32-make，请先把它放进 PATH。")
+            return
+
+        def after():
+            self._packed = (key, bits)
+            if then_run:
+                self.on_run()
+            else:
+                self.status.configure(text="打包完成")
+
+        self._start(cmd, "打包 %s %s 位" % (TARGETS[key]["label"], bits), after)
+
+    def on_run(self):
+        if self.busy:
+            return
+        key = self._platform_key()
+        bits = self._bits()
+        if key == "x86":
+            if not ISO.exists():
+                self._log("haoos.iso 不存在：请先点“打包”。")
+                return
+            if self._packed != (key, bits):
+                # One ISO file for both widths: booting it without packing in
+                # this session may start whatever was last written there.
+                self._log("提示：本次会话还没有打包 x86 %s 位，"
+                          "将启动磁盘上现有的 haoos.iso；"
+                          "若刚切换了位数，请先点“打包”。" % bits)
+            if bits == "32":
+                self._log("说明：32 位内核目前在文本 shell 运行——该架构的 "
+                          "ring 3 上下文切换尚未实现，图形桌面（displayd）"
+                          "只在 64 位镜像上可用。打包本身是完整的。")
+            cmd = gui_run_cmd(key, bits, self.boot.get())
+        else:
+            kernel = gui_kernel_path(key)
+            if not kernel.exists():
+                self._log("找不到 %s：请先点“打包”。"
+                          % kernel.relative_to(ROOT))
+                return
+            cmd = gui_run_cmd(key, bits, None)
+            if not shutil.which(cmd[0]):
+                self._log("找不到 %s，请先安装 QEMU 并加入 PATH。" % cmd[0])
+                return
+        self._start(cmd, "运行 %s %s 位" % (TARGETS[key]["label"], bits))
+
+    def on_stop(self):
+        proc = self.proc
+        if not proc or proc.poll() is not None:
+            return
+        self._log("（正在停止，等价于关闭 QEMU 窗口…）")
+        try:
+            if os.name == "nt":
+                # The build and the x86 run both have children (compiler,
+                # qemu); kill the tree so no orphan keeps a port or the disk.
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                proc.terminate()
+        except OSError as exc:
+            self._log("停止失败：%s" % exc)
+
+    def on_clear(self):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.configure(state="disabled")
+
+    def on_open(self, path):
+        path = Path(path)
+        if not path.exists():
+            self._log("日志还不存在：%s" % path)
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except OSError as exc:
+            self._log("打开日志失败：%s" % exc)
+
+    def on_open_kernel(self):
+        key = self._platform_key()
+        if key == "x86":
+            self.on_open(ROOT / gui_boot_log(self._bits()))
+        else:
+            self.on_open(gui_serial_log(key))
+
+
+def launch_gui(args=None):
+    """Open the graphical launcher (what --gui does)."""
+    if tk is None:
+        print("无法启动图形界面：当前 Python 没有 tkinter。\n"
+              "请安装带 Tk 的 Python，或继续使用命令行参数。")
+        return 1
+    root = tk.Tk()
+    seed = getattr(args, "arch", "64") if args is not None else "64"
+    LauncherGui(root, seed)
+    root.mainloop()
+    return 0
+
+
 def main():
     global BOOT_LOG, BOOT_LOG_REL
 
@@ -2276,6 +2759,10 @@ def main():
                "      python start.py --shell    # 停在文本 shell",
     )
     parser.add_argument("--no-build", action="store_true", help="跳过编译")
+    parser.add_argument("--gui", action="store_true",
+                        help="打开图形启动器：选择平台（x86 / ARM / RISC-V）与位数，"
+                             "打包并运行；构建与 QEMU 输出实时显示，"
+                             "同时写入 build/launcher_gui.log")
     parser.add_argument("--bios", action="store_true",
                         help="走传统 BIOS：SeaBIOS -> HaoBoot BIOS 引导器 -> 内核，"
                              "不经过 UEFI")
@@ -2423,6 +2910,12 @@ def main():
     parser.add_argument("--no-disk", action="store_true",
                         help="不挂数据盘，回到纯内存运行（/disk 退化为 tmpfs 目录）")
     args = parser.parse_args()
+
+    # No arguments means "open the launcher": the picker is the default start,
+    # and any flag keeps the command line path. A Python without tkinter falls
+    # back to the CLI so a bare run still builds instead of doing nothing.
+    if args.gui or (len(sys.argv) == 1 and tk is not None):
+        return launch_gui(args)
 
     # The boot log is how a scripted run watches the machine come up, so it
     # has to be wayable: two machines pointed at one path truncate each
