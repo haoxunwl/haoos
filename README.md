@@ -3,11 +3,13 @@ HaoOS操作系统
 x86/arm/riscv
 haoos系统采用c和汇编语言编写，非Linux，是一个真正的从零开发的操作系统。
 
+当前项目暂未开源，之所以暂时没有开源主要有一下几点考量，第一当前系统不完美不完善，不会有很多人使用，第二开源后我短时间没有办法审核那么多代码，后续一定会开源的。
+
 # HaoOS 自研说明与系统实现原理
 
-**文档版本**：1.0  
-**对应代码**：`haoos3.0` 工作树，x86-64 主线  
-**日期**：2026-10-31  
+**文档版本**：1.1  
+**对应代码**：`haoos3.0` 工作树，x86-64 主线，另有 x86-32 / ARMv7 / RISC-V 64 构建  
+**日期**：2026-12-07  
 
 写这份文档的原因很直接：只要一个操作系统能开机、能进桌面，就会有人问“是不是套了 Linux”“是不是拿 GRUB 改的”“驱动是不是从别的项目抄的”。这些问题不该靠口头解释，所以把代码摊开，按“引导器—内核—驱动—用户态”的顺序讲一遍，再把第三方数据单独列出来。看完之后，哪些是自己写的、哪些是拿来的，应该能自己判断。
 
@@ -72,6 +74,8 @@ HaoOS 3.0 是一套从引导器开始写的操作系统，不是套壳，也不�
 - `x86_64-elf-gcc` 15.2.0（交叉编译器）
 - `nasm`
 - `x86_64-elf-ld`
+- `arm-none-eabi-gcc`（ARMv7 目标；只在该目标构建时需要）
+- `riscv-none-elf-gcc`（RISC-V 64 目标；同上）
 - Python 3（打包 ISO、生成表、签名、启动器与测试模拟：`start.py` 和 `tools/`）
 - QEMU + OVMF/SeaBIOS（运行环境）
 
@@ -620,22 +624,29 @@ VGA/串口
 
 ### 6.1 从源码构建
 
-前提：`x86_64-elf-gcc`、`nasm`、`python3`、`pycdlib`、QEMU、OVMF。
+前提：x86 目标需要 `x86_64-elf-gcc`、`nasm`、`python3`、`pycdlib`、QEMU、OVMF；ARM / RISC-V 目标另外需要 `arm-none-eabi-gcc` 与 `riscv-none-elf-gcc`。
 
 ```bash
 make clean
-make ARCH=64 iso
+make ARCH=64 iso          # x86-64：BIOS + UEFI 双引导 ISO
+make ARCH=32 iso          # x86-32：BIOS ISO
+make ARCH=arm FULL=1      # ARMv7 virt：进程模型 + 显示服务 + 桌面
+make ARCH=riscv FULL=1    # RISC-V 64 virt：同上
 ```
 
-产物是 `haoos.iso`。构建过程不需要联网；生成表已经提交在仓库里。
+x86 的产物是 `haoos.iso`（`ARCH=32` 只含 BIOS 链）。ARM / RISC-V 没有 x86 那套 ISO 引导器，`FULL=1` 直接产出内核 ELF——`buildarm-full/haoos-arm.elf`、`buildriscv-full/haoos-riscv.elf`，由 QEMU `-kernel` 启动。构建过程不需要联网；生成表已经提交在仓库里。
 
 运行：
 
 ```bash
-python start.py          # UEFI + OVMF，进桌面
-python start.py --bios   # SeaBIOS + HaoBoot BIOS
+python start.py          # 无参数：打开图形启动器
+python start.py --gui    # 同上，显式指定
+python start.py --bios   # CLI：SeaBIOS + HaoBoot BIOS 链
+python start.py --arch 32 --bios   # x86-32，停在文本 shell
 python start.py --shell  # 停在文本 shell
 ```
+
+图形启动器（`start.py` 内的 Tkinter 界面）提供平台与位数的组合选择：x86 为 64/32 位、UEFI 或 BIOS；ARM 固定 32 位、RISC-V 固定 64 位，两者都直接内核启动。界面上的“打包”“运行”“打包并运行”分别调用对应的 `make` 与 QEMU 命令；下方日志面板实时显示 make、QEMU 和内核串口输出，全部写入 `build/launcher_gui.log`，并可一键打开启动器日志或内核日志。带任何命令行参数时走原来的 CLI 路径；无参数才打开选择界面。
 
 ### 6.2 审计命令
 
@@ -663,7 +674,9 @@ python start.py --shell
 - 链接行只有 `-lgcc`；
 - 启动日志出现 `HaoBoot 1.1`、`Boot chain: HaoBoot UEFI 1.1`、`Boot entry: ...`、`[ 1/34]` 到 `[34/34]`；
 - 完整性校验打印 SHA-256，并写 TPM PCR10；
-- `--bios` 走 SeaBIOS，日志里 `Boot chain` 会变成 BIOS 链。
+- `--bios` 走 SeaBIOS，日志里 `Boot chain` 会变成 BIOS 链；
+- `ARCH=32` 能完成打包并进入 `root@haoos:/#` 文本 shell（32 位暂无 ring 3 上下文切换，不进桌面）；
+- `ARCH=arm FULL=1` / `ARCH=riscv FULL=1` 在 QEMU virt 下经 ramfb 与 virtio 键鼠进入图形桌面。
 
 ---
 
@@ -675,7 +688,7 @@ python start.py --shell
 2. **Wi-Fi/蓝牙是协议栈自研、传输模拟。** 真机上需要补真实无线网卡和蓝牙控制器驱动，才能算“可用”。
 3. **NVIDIA 只做到“能显示”。** 不做 modesetting，2D 引擎未启用；显示时序沿用 UEFI GOP。AMD/Intel 显卡也只有基础 framebuffer。
 4. **MSI/MSI-X 与线程化下半部已落地，向量拆分还不完整。** `kernel/drivers/msi.c` 解析 PCI 的 MSI/MSI-X 能力、从 0x60–0x6F 分配向量（`msi_request_multi()` 一次可以拿多个，MSI 降级为单向量）并按 MSI-X 优先编程；AHCI/SATA 走 MSI，NVMe、Intel e1000/e1000e、Realtek RTL8168/8169 和 xHCI 在能力可用时走 MSI-X/MSI，否则回退轮询（RTL8139 本身没有 MSI）。NVMe 已把 admin 队列和 I/O 队列拆到两个向量——Create I/O CQ 的 IEN 位必须置 1，否则 I/O 队列完全静默，看起来就像“只有 admin 队列有中断”。`kernel/bh.c` 提供线程化下半部：硬中断只应答并标脏，`bh` 服务线程在任务上下文跑注册函数，e1000/RTL8168 的收包和整个网络栈（收包 + 协议定时器）都已经移过去。e1000e 在双队列型号上把两个收包队列、发送完成、链路/溢出拆成四条向量（IVAR 的五个 nibble 依次是 RXQ0、RXQ1、TXQ0、TXQ1、OTHER，漏掉最后一个链路中断就一条也不来），单队列型号仍是三条；每条向量还会按序分配到不同的在线 CPU，而不是全部由 BSP 应答。RTL8168 仍单向量。xHCI 支持多 interrupter（本内核用到 4 个，槽位轮转，鼠标事件会落在 1 号），注意两个独立中断门（USBCMD.INTE 和 IMAN.IE）以及 IMAN 写入必须同时保留 IE。下一步是更细的队列拆分与真机验证。
-5. **ARM/RISC-V 端口不完整。** `arch/riscv/riscv_missing.c` 里大量子系统是空实现（存储、网络、Wi-Fi、蓝牙、SSH、账户、音频、风扇、游戏）；ARM 端口同样还在补。
+5. **ARM/RISC-V 只到“能进桌面”。** `FULL=1` 构建在 QEMU virt 下已经能起进程模型、显示服务和桌面（ramfb 上屏、virtio 键鼠输入）；但 `arch/riscv/riscv_missing.c` 里存储、网络、Wi-Fi、蓝牙、SSH、账户、音频、风扇等仍是空实现，ARM 端口同样在补。x86-32 缺 ring 3 上下文切换，只能到文本 shell。
 6. **兼容层依赖别人的契约。** Linux/Windows ABI 翻译层是自己写的，但运行的是别人生态的程序；它们能跑多少，取决于翻译表覆盖多少调用。
 7. **第三方数据。** 见 2.4。字体、根证书、媒体码表都有许可证；如果要做商业发行，需要逐项复核许可证和署名要求。
 8. **多 CPU 配置下仍有偶发崩溃，已把范围缩到上下文切换/KPTI。** 单 CPU 反复验证稳定。已经排除的：① 发送路径的静态帧缓冲原先只靠 `irq_save_flags()` 保护（多核上只挡本核重入），已改成「关中断 + 自旋锁」；② IDT 门被写坏——`irq` 现在会输出 `IDT gates: all intact`（`idt_check_gates()` 逐项校验选择子/类型/目标），故障前每次检查都完整；③ AP 被重复启动——在 trampoline 入口打了一个串口字节，整场运行恰好 3 个（三个 AP 各一次），崩溃前后没有第四个。启动自检里的 `heap: bad header … canary 0` 也不是损坏：那是 `heap_selftest()` 故意破坏块头、确认检查器能发现的负向用例。
@@ -738,7 +751,7 @@ haoos3.0/
 ├── include/              内核/用户态头文件
 ├── tools/                构建、打包、生成表、签名
 ├── img/                  字体、图标、壁纸、码表（数据）
-└── start.py              QEMU 启动器（含 Wi-Fi/蓝牙模拟器）
+└── start.py              图形/命令行启动器（多平台打包与运行，含 Wi-Fi/蓝牙模拟器）
 ```
 
 ### B. 驱动清单
@@ -785,3 +798,5 @@ HaoOS 3.0 的代码是从引导器开始自己写的；第三方的东西是字�
 ---
 
 **声明**：本文中的代码规模、链接行为、启动日志均可在当前工作树中复核。第三方数据的许可证以其原始项目为准；商业发行前请逐项复核署名与分发要求。
+
+
